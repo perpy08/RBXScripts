@@ -1,7 +1,7 @@
 --[[
 =====================================================================
   ZEN GLITCH · UNIVERSAL MISC
-  Refined build (LuaU · LocalScript)
+  No Clip + Full Bright build (LuaU · LocalScript)
 ---------------------------------------------------------------------
   · Single Misc panel - World//Zero and FPS modules removed
   · Multi Jump with optional, nested SAFE LANDING
@@ -11,7 +11,7 @@
   · One shared Heartbeat for ghost trail + animation jitter
   · Per-character janitor -> zero connection leaks on respawn
   · Persistence: ZenGlitch_Misc.json (State restored on load)
-  · Auto-reload: Universal-Misc.lua on teleport
+  · Auto-reload: opt-in via Config.ReloadUrl on teleport
 =====================================================================
 ]]
 
@@ -37,6 +37,7 @@ local Config = {
 	AnimSkipBase       = 0.15,
 	ToggleKey          = Enum.KeyCode.RightShift,
 	SaveFile           = "ZenGlitch_Misc.json",
+	ReloadUrl          = "", -- Set to your hosted, updated script for teleport reload.
 }
 
 -- Persistence ---------------------------------------------------------
@@ -57,6 +58,8 @@ local State = {
 	PlayerESPActive        = false,
 	KillGlowActive         = false,
 	GlitchActive           = false,
+	NoClipActive           = false,
+	FullBrightActive       = false,
 	CurrentSpeedMultiplier = 1.0,
 	SlowSpeedMultiplier    = 1.0,
 	AttackSpeedMultiplier  = 1.0,
@@ -118,6 +121,190 @@ local function activeMultiplier()
 	end
 	return 1 / math.max(State.SlowSpeedMultiplier, 0.01)
 end
+
+-- =====================================================================
+--  NO CLIP - reversible, respawn-safe character collisions
+-- =====================================================================
+local NoClip = {}
+local noClipConnection = nil
+local noClipCharacter = nil
+local noClipJanitor = newJanitor()
+local originalCollisions = setmetatable({}, { __mode = "k" })
+
+local function restoreCollisions()
+	for part, canCollide in pairs(originalCollisions) do
+		pcall(function() part.CanCollide = canCollide end)
+	end
+	table.clear(originalCollisions)
+end
+
+local function detachNoClipCharacter()
+	noClipJanitor.clean()
+	restoreCollisions()
+	noClipCharacter = nil
+end
+
+local function bindNoClipCharacter(character)
+	detachNoClipCharacter()
+	if not character then return end
+	noClipCharacter = character
+
+	local function trackPart(part)
+		if not part:IsA("BasePart") then return end
+		if originalCollisions[part] == nil then
+			originalCollisions[part] = part.CanCollide
+		end
+		part.CanCollide = false
+	end
+
+	for _, part in ipairs(character:GetDescendants()) do
+		trackPart(part)
+	end
+	noClipJanitor.connect(character.DescendantAdded, trackPart)
+	noClipJanitor.connect(character.DescendantRemoving, function(part)
+		local original = originalCollisions[part]
+		if original ~= nil then
+			pcall(function() part.CanCollide = original end)
+			originalCollisions[part] = nil
+		end
+	end)
+end
+
+function NoClip.setEnabled(on)
+	State.NoClipActive = on == true
+	if noClipConnection then
+		noClipConnection:Disconnect()
+		noClipConnection = nil
+	end
+	detachNoClipCharacter()
+
+	if State.NoClipActive then
+		bindNoClipCharacter(LocalPlayer.Character)
+		-- Apply before physics; only cached character parts are visited.
+		noClipConnection = RunService.PreSimulation:Connect(function()
+			for part in pairs(originalCollisions) do
+				if part.Parent and part.CanCollide then
+					part.CanCollide = false
+				end
+			end
+		end)
+	end
+	saveSettings()
+end
+
+RootJanitor.connect(LocalPlayer.CharacterAdded, function(character)
+	if State.NoClipActive then bindNoClipCharacter(character) end
+end)
+RootJanitor.connect(LocalPlayer.CharacterRemoving, function(character)
+	if character == noClipCharacter then detachNoClipCharacter() end
+end)
+RootJanitor.add({ clean = function()
+	if noClipConnection then
+		noClipConnection:Disconnect()
+		noClipConnection = nil
+	end
+	detachNoClipCharacter()
+end })
+
+-- =====================================================================
+--  FULL BRIGHT - clear lighting, no distance fog or atmospheric haze
+-- =====================================================================
+local FullBright = {}
+local fullBrightEnabled = false
+local fullBrightJanitor = newJanitor()
+local fullBrightCameraJanitor = newJanitor()
+local originalLighting = setmetatable({}, { __mode = "k" })
+
+local FULL_BRIGHT_VALUES = {
+	Brightness = 2,
+	ClockTime = 14,
+	Ambient = Color3.fromRGB(200, 200, 200),
+	OutdoorAmbient = Color3.fromRGB(200, 200, 200),
+	GlobalShadows = false,
+	FogStart = 100000,
+	FogEnd = 1000000,
+	ExposureCompensation = 0,
+}
+
+local function overrideLightingProperties(object, values, janitor)
+	local saved = originalLighting[object]
+	if not saved then
+		saved = {}
+		originalLighting[object] = saved
+	end
+	for property, value in pairs(values) do
+		if saved[property] == nil then
+			saved[property] = object[property]
+		end
+		local function enforce()
+			if fullBrightEnabled and object.Parent
+				and object[property] ~= value then
+				object[property] = value
+			end
+		end
+		enforce()
+		janitor.connect(object:GetPropertyChangedSignal(property), enforce)
+	end
+end
+
+local function watchLightingEffect(effect, janitor)
+	if effect:IsA("Atmosphere") then
+		overrideLightingProperties(effect, {
+			Density = 0, Haze = 0, Glare = 0,
+		}, janitor)
+	elseif effect:IsA("ColorCorrectionEffect") and effect.Name ~= "ZenTint" then
+		overrideLightingProperties(effect, { Enabled = false }, janitor)
+	end
+end
+
+local function bindFullBrightCamera()
+	fullBrightCameraJanitor.clean()
+	local camera = workspace.CurrentCamera
+	if not camera then return end
+	for _, effect in ipairs(camera:GetDescendants()) do
+		watchLightingEffect(effect, fullBrightCameraJanitor)
+	end
+	fullBrightCameraJanitor.connect(camera.DescendantAdded, function(effect)
+		watchLightingEffect(effect, fullBrightCameraJanitor)
+	end)
+end
+
+local function restoreLighting()
+	fullBrightEnabled = false
+	fullBrightJanitor.clean()
+	fullBrightCameraJanitor.clean()
+	for object, properties in pairs(originalLighting) do
+		for property, value in pairs(properties) do
+			pcall(function() object[property] = value end)
+		end
+	end
+	table.clear(originalLighting)
+end
+
+function FullBright.setEnabled(on)
+	State.FullBrightActive = on == true
+	if State.FullBrightActive == fullBrightEnabled then return end
+	if not State.FullBrightActive then
+		restoreLighting()
+		saveSettings()
+		return
+	end
+
+	fullBrightEnabled = true
+	overrideLightingProperties(Lighting, FULL_BRIGHT_VALUES, fullBrightJanitor)
+	for _, effect in ipairs(Lighting:GetDescendants()) do
+		watchLightingEffect(effect, fullBrightJanitor)
+	end
+	fullBrightJanitor.connect(Lighting.DescendantAdded, function(effect)
+		watchLightingEffect(effect, fullBrightJanitor)
+	end)
+	fullBrightJanitor.connect(workspace:GetPropertyChangedSignal("CurrentCamera"),
+		bindFullBrightCamera)
+	bindFullBrightCamera()
+	saveSettings()
+end
+
+RootJanitor.add({ clean = restoreLighting })
 
 -- =====================================================================
 --  1 · ESP (event-driven)
@@ -845,6 +1032,10 @@ addToggle("instant interact",
 )
 
 addSectionLabel("movement")
+addToggle("no clip",
+	function() return State.NoClipActive end,
+	NoClip.setEnabled
+)
 
 -- Multi Jump + nested Safe Landing
 local safeLandRow
@@ -898,6 +1089,10 @@ addStepper("attack speed", "atk",
 	0.25, 10, 0.25)
 
 addSectionLabel("visuals")
+addToggle("full bright",
+	function() return State.FullBrightActive end,
+	FullBright.setEnabled
+)
 addToggle("player esp",
 	function() return State.PlayerESPActive end,
 	ESP.setEnabled)
@@ -973,25 +1168,28 @@ end)
 RootJanitor.add(PanelGui)
 PanelGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
 
+-- Restore saved feature preferences after the panel is ready.
+NoClip.setEnabled(State.NoClipActive)
+FullBright.setEnabled(State.FullBrightActive)
+
 -- Persist immediately so a fresh reload keeps the panel's setup
 saveSettings()
 
--- Auto-reload across teleports (Universal-Misc.lua)
-if queue_on_teleport then
-	queue_on_teleport([[
+-- Only reload a hosted copy of THIS updated script, never the old source.
+if queue_on_teleport and Config.ReloadUrl ~= "" then
+	queue_on_teleport(string.format([[
 		repeat task.wait() until game:IsLoaded()
 		task.wait(2)
 		if _G.__ZenGlitchJanitor then
 			pcall(function() _G.__ZenGlitchJanitor.clean() end)
 			_G.__ZenGlitchJanitor = nil
 		end
-		local ok, res = pcall(game.HttpGet, game,
-			"https://raw.githubusercontent.com/perpy08/RBXScripts/main/Universal-Misc.lua")
-		if ok and res then
-			local fn = loadstring(res)
+		local ok, result = pcall(game.HttpGet, game, %q)
+		if ok and result then
+			local fn = loadstring(result)
 			if fn then fn() end
 		end
-	]])
+	]], Config.ReloadUrl))
 end
 
 print("[ZenGlitch] Universal Misc loaded — Alt / RightShift toggles the panel")
