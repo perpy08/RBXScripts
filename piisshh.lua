@@ -1705,6 +1705,11 @@ function PishFluent:CreateWindow(opts)
 			return row
 		end
 
+		if tabOpts.Hidden then
+			btn.Visible = false
+			btn.Size = UDim2.new(0, 0, 0, 0)
+		end
+
 		if idx == 1 then Window:SelectTab(1) end
 		return tab
 	end
@@ -2859,13 +2864,16 @@ end
 
 
 --Hypexz provides Lucide Icons https://lucide.dev/icons/ for the tabs, icons are optional
+-- Pish layout: only Auto-Fish and Teleport are shown. The legacy pages are
+-- created hidden so every original loop still finds its Options.<id>.
 local Tabs = {
-    Main = Window:AddTab({ Title = "Main", Icon = "home" }),
-    Rod = Window:AddTab({ Title = "Red Settings",Icon = "glass-water"}),
-    Teleport = Window:AddTab{Title = "Teleport",Icon = "map"},
-    Shop = Window:AddTab({Title = "Shop",Icon = "shopping-cart"}),
-    Settings = Window:AddTab({ Title = "Settings", Icon = "settings" })
+    Main = Window:AddTab({ Title = "Auto-Fish", Icon = "home" }),
 }
+local TeleportPage = Window:AddTab({ Title = "Teleport", Icon = "map" }) -- visible, intentionally blank
+Tabs.Rod = Window:AddTab({ Title = "Rod", Hidden = true })
+Tabs.Shop = Window:AddTab({ Title = "Shop", Hidden = true })
+Tabs.Settings = Window:AddTab({ Title = "Settings", Hidden = true })
+Tabs.Teleport = Window:AddTab({ Title = "Legacy", Hidden = true })
 
 
 
@@ -2923,43 +2931,6 @@ local FarmSection = Tabs.Main:AddSection("Main")
 
 
 
-Tabs.Main:AddButton({
-    Title = "Set Position Farm",
-    Callback = function()
-        Window:Dialog({
-            Title = "Save Notify",
-            Content = "Confirm For Save Position",
-            Buttons = {
-                {
-                    Title = "Confirm",
-                    Callback = function()
-                        if HumanoidRootPart then
-                            -- ToEulerAnglesYXZ returns (x, y, z); the old code stored x (pitch)
-                            local _, savedYaw = HumanoidRootPart.CFrame:ToEulerAnglesYXZ()
-                            _G.Settings.Farm.Position = {
-                                X = HumanoidRootPart.CFrame.X,
-                                Y = HumanoidRootPart.CFrame.Y,
-                                Z = HumanoidRootPart.CFrame.Z,
-                                Yaw = savedYaw
-                            }
-                            getgenv().SaveSetting()
-                            savedPosition = HumanoidRootPart.CFrame
-                            print("Position Saved!")
-                        else
-                            print("HumanoidRootPart not found!")
-                        end
-                    end
-                },
-                {
-                    Title = "Cancel",
-                    Callback = function()
-                        print("Cancle Succ")
-                    end
-                }
-            }
-        })
-    end
-})
 
 local StartFarmTogle = Tabs.Main:AddToggle("StartFarmTogle", {Title = "Enable Farm", Default = _G.Settings.Farm.Enable })
 StartFarmTogle:OnChanged(function(value)
@@ -3007,7 +2978,7 @@ end)
 
 local function ChangRod(rodName)
     local attempts = 0
-    repeat task.wait() 
+    repeat task.wait(0.2) 
         game:GetService("ReplicatedStorage").packages.Net["RF/Rod/Equip"]:InvokeServer(rodName)
     attempts = attempts + 1
     until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName) or attempts >= 30
@@ -3024,7 +2995,7 @@ local function ensureRod(rodName)
     if not Backpack:FindFirstChild(rodName) and not Character:FindFirstChild(rodName) then
         print("Ensure : ",rodName)
         local attempts = 0
-        repeat task.wait() 
+        repeat task.wait(0.2) 
             game:GetService("ReplicatedStorage").packages.Net["RF/Rod/Equip"]:InvokeServer(rodName)
         attempts = attempts + 1
         until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName) or attempts >= 30
@@ -3305,11 +3276,11 @@ spawn(function()
         },
     }
 
-    local ZonesFolder = Workspace:WaitForChild("zones"):WaitForChild("fishing")
+    local ZonesFolder = Workspace:FindFirstChild("zones") and Workspace.zones:FindFirstChild("fishing")
     local function getBossTargetCFrame(info)
         if info.cframe then
             return info.cframe
-        elseif info.zone then
+        elseif info.zone and ZonesFolder then
             local zone = ZonesFolder:FindFirstChild(info.zone)
             if zone then
                 return zone.CFrame * CFrame.new(info.offset or Vector3.zero)
@@ -3325,12 +3296,22 @@ spawn(function()
             return
         end
 
+        -- Auto-fish must not wait on the boss/world probes: with boss farming
+        -- off we are fishing exactly where we stand, so Ready goes true here
+        -- instead of at the end of a chain that can yield forever.
+        if not _G.Settings.Boss.Enable then
+            getgenv().Ready = true
+        end
+
         xpcall(function()
 
-            local WorldFolder = ReplicatedStorage:WaitForChild("world")
-            local WeatherValue = WorldFolder:WaitForChild("weather").Value
-            local CycleValue = WorldFolder:WaitForChild("cycle").Value
-            local ZonesFolder = Workspace:WaitForChild("zones"):WaitForChild("fishing")
+            local WorldFolder = ReplicatedStorage:FindFirstChild("world")
+            local weatherVal = WorldFolder and WorldFolder:FindFirstChild("weather")
+            local cycleVal = WorldFolder and WorldFolder:FindFirstChild("cycle")
+            local WeatherValue = (weatherVal and weatherVal.Value) or ""
+            local CycleValue = (cycleVal and cycleVal.Value) or "Day"
+            local zonesRoot = Workspace:FindFirstChild("zones")
+            local ZonesFolder = zonesRoot and zonesRoot:FindFirstChild("fishing")
 
             local ROD_SCYLLA = _G.Settings.Farm.Rod.ScyllaRod or "Rod Of The Zenith"
             local ROD_MOSSJAW = _G.Settings.Farm.Rod.MossjawRod or "Elder Mossripper"
@@ -3420,41 +3401,23 @@ spawn(function()
                                     end
                                 else
                                     ensureRod(ROD_MAIN)
-                                    if ModeFarm == "Save Position" then
-                                        AutoFreeze = false
-                                        Status:SetTitle("Status : Position")
-                                        TPB(savedPosition)
-                                    else
-                                        Status:SetTitle("Status : Non Position")
-                                        rememberPosition()
-                                        AutoFreeze = true
-                                    end
+                                    -- auto-fish: no saved spot, no teleport, no freeze — fish where you stand
+                                    AutoFreeze = false
+                                    Status:SetTitle("Status : Fishing here")
                                     getgenv().Ready = true
                                 end
                             else
                                 ensureRod(ROD_MAIN)
-                                if ModeFarm == "Save Position" then
-                                    AutoFreeze = false
-                                    Status:SetTitle("Status : Position")
-                                    TPB(savedPosition)
-                                else
-                                    Status:SetTitle("Status : Non Position")
-                                    rememberPosition()
-                                    AutoFreeze = true
-                                end
+                                -- auto-fish: no saved spot, no teleport, no freeze — fish where you stand
+                                AutoFreeze = false
+                                Status:SetTitle("Status : Fishing here")
                                 getgenv().Ready = true
                             end
                         else
                             ensureRod(ROD_MAIN)
-                            if ModeFarm == "Save Position" then
-                                AutoFreeze = false
-                                Status:SetTitle("Status : Position")
-                                TPB(savedPosition)
-                            else
-                                Status:SetTitle("Status : Non Position")
-                                rememberPosition()
-                                AutoFreeze = true
-                            end
+                            -- auto-fish: no saved spot, no teleport, no freeze — fish where you stand
+                            AutoFreeze = false
+                            Status:SetTitle("Status : Fishing here")
                             getgenv().Ready = true
                         end
                     end
@@ -3976,8 +3939,13 @@ task.spawn(function()
                 local Farm = Settings.Farm
                 local Boss = Settings.Boss
                 local ModeFarm = Farm.Mode
-                local BossSpawn = CheckBoss() or CheckBoss2()
-                local EventState = game:GetService("ReplicatedStorage").world.admin_event.Value
+                local okBoss, bossRes = pcall(function() return CheckBoss() or CheckBoss2() end)
+                local BossSpawn = okBoss and bossRes or nil
+                -- admin_event is optional: if the game does not expose it, skip event routing
+                local EventState = "None"
+                local worldFolder = ReplicatedStorage:FindFirstChild("world")
+                local adminEvent = worldFolder and worldFolder:FindFirstChild("admin_event")
+                if adminEvent then EventState = adminEvent.Value end
 
 
                 _G.RodSelect = nil
@@ -4077,6 +4045,7 @@ task.spawn(function()
 
             if not suc then
                 warn("Error:", err)
+                pcall(function() tmssme:SetTitle("Farm err : " .. tostring(err)) end)
             end
         end
     end
@@ -4086,7 +4055,7 @@ local FarmSection = Tabs.Main:AddSection("Setting Farm")
 
 local Mfv = Tabs.Main:AddDropdown("Mfv", {
     Title = "Select Mode Farm",
-    Values = {"Money","Trash","Level","Enchant Relic","Save Position","Freez"},
+    Values = {"Money","Trash","Level","Enchant Relic"},
     Multi = false,
     Default = _G.Settings.Farm.Mode,
 })
