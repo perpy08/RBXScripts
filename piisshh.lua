@@ -2497,16 +2497,18 @@ function TPReturner()
 end
 
 function Teleport()
-    while wait() do
+    -- paced: the original looped on wait() and re-fetched the servers API every
+    -- pass, which rate-limits long before a free server is actually found.
+    for _ = 1, 15 do
         pcall(function()
             TPReturner()
             if foundAnything ~= "" then
                 TPReturner()
             end
         end)
+        task.wait(1)
     end
 end
-
 
 task.spawn(function()
     while wait() do
@@ -2587,8 +2589,19 @@ local function TPB(...)
         RealTarget = CFrame.new(args[1], args[2], args[3])
     end
 
-end
+    if not RealTarget then
+        warn("TPB: no valid target — nothing to move to")
+        return
+    end
 
+    local player = game.Players.LocalPlayer
+    local character = player.Character
+    if not character then return end
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    root.CFrame = RealTarget
+end
 local function TP(...)
     local args = {...}
     local targetPos = args[1]
@@ -2615,11 +2628,20 @@ local function TP(...)
 
     -- Death/respawn handler (no tween cancel needed)
     if humanoid.Health <= 0 then
-        repeat task.wait() until humanoid.Health > 0
-        task.wait(0.2)  -- Small buffer after respawn
-        character = player.Character
-        humanoid = character:WaitForChild("Humanoid")
-        root = character:WaitForChild("HumanoidRootPart")
+        -- bounded: the old humanoid never changes Health after a respawn, so the
+        -- original "until humanoid.Health > 0" could hang TP (and the farm) forever
+        local deadline = os.clock() + 15
+        repeat
+            task.wait(0.1)
+            character = player.Character
+            humanoid = character and character:FindFirstChild("Humanoid")
+            root = character and character:FindFirstChild("HumanoidRootPart")
+        until (humanoid and humanoid.Health > 0 and root) or os.clock() > deadline
+        if not (humanoid and root) then
+            warn("TP: respawn wait timed out")
+            return
+        end
+        task.wait(0.2)
     end
 
     -- Instant player teleport
@@ -2912,11 +2934,13 @@ Tabs.Main:AddButton({
                     Title = "Confirm",
                     Callback = function()
                         if HumanoidRootPart then
+                            -- ToEulerAnglesYXZ returns (x, y, z); the old code stored x (pitch)
+                            local _, savedYaw = HumanoidRootPart.CFrame:ToEulerAnglesYXZ()
                             _G.Settings.Farm.Position = {
                                 X = HumanoidRootPart.CFrame.X,
                                 Y = HumanoidRootPart.CFrame.Y,
                                 Z = HumanoidRootPart.CFrame.Z,
-                                Yaw = HumanoidRootPart.CFrame:ToEulerAnglesYXZ()
+                                Yaw = savedYaw
                             }
                             getgenv().SaveSetting()
                             savedPosition = HumanoidRootPart.CFrame
@@ -2982,9 +3006,14 @@ end)
 
 
 local function ChangRod(rodName)
+    local attempts = 0
     repeat task.wait() 
         game:GetService("ReplicatedStorage").packages.Net["RF/Rod/Equip"]:InvokeServer(rodName)
-    until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName)
+    attempts = attempts + 1
+    until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName) or attempts >= 30
+    if not (LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName)) then
+        warn("[Pish] Rod equip timed out — check FarmRod/ScyllaRod/MossjawRod names")
+    end
     print("Changed Rod : ",rodName)
 end
 
@@ -2994,9 +3023,14 @@ local function ensureRod(rodName)
     local Backpack = LocalPlayer:WaitForChild("Backpack")
     if not Backpack:FindFirstChild(rodName) and not Character:FindFirstChild(rodName) then
         print("Ensure : ",rodName)
+        local attempts = 0
         repeat task.wait() 
             game:GetService("ReplicatedStorage").packages.Net["RF/Rod/Equip"]:InvokeServer(rodName)
-        until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName)
+        attempts = attempts + 1
+        until LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName) or attempts >= 30
+        if not (LocalPlayer.Backpack:FindFirstChild(rodName) or Character:FindFirstChild(rodName)) then
+            warn("[Pish] Rod equip timed out — check the rod name in Red Settings")
+        end
         print("Change Rod Success",rodName)
         return
     end
@@ -3973,26 +4007,33 @@ task.spawn(function()
                         -- print("Changing Rod to : ",_G.RodSelect)
                     end
                     print("wait for equip tool : ",_G.RodSelect)
-                    repeat RunService.Heartbeat:Wait(1) until LocalPlayer.Backpack:FindFirstChild(_G.RodSelect) or not getgenv().Ready
+                    local equipWait = 0
+                    repeat RunService.Heartbeat:Wait() equipWait = equipWait + 1
+                    until LocalPlayer.Backpack:FindFirstChild(_G.RodSelect) or not getgenv().Ready or equipWait > 300
                     if LocalPlayer.Backpack:FindFirstChild(_G.RodSelect) then
                         print("Equip Tool : ",_G.RodSelect)
                         LocalPlayer.Character.Humanoid:EquipTool(LocalPlayer.Backpack:FindFirstChild(_G.RodSelect))
                     end
-                    repeat RunService.Heartbeat:Wait(1) until Character:FindFirstChild(_G.RodSelect) or not getgenv().Ready
+                    local heldWait = 0
+                    repeat RunService.Heartbeat:Wait() heldWait = heldWait + 1
+                    until Character:FindFirstChild(_G.RodSelect) or not getgenv().Ready or heldWait > 300
                     print("Equiped Rod : ",_G.RodSelect)
                 end
 
                 local rodCharacter = Character:FindFirstChild(_G.RodSelect)
-                local bobber = rodCharacter:FindFirstChild("bobber")
+                local bobber = rodCharacter and rodCharacter:FindFirstChild("bobber")
                 local ShakeUi = PlayerGui:FindFirstChild("shakeui")
                 local ReelUi = PlayerGui:FindFirstChild("reel")
 
-                if not bobber and _G.Settings.Farm.Cast.Enable then
+                if not bobber and rodCharacter and _G.Settings.Farm.Cast.Enable then
                     print("cast")
                     local castPower = (_G.Settings.Farm.Cast.Mode == "Perfect" and 100) or (_G.Settings.Farm.Cast.Mode == "Random" and math.random(75,100)) or 100
                     rodCharacter.events.castAsync:InvokeServer(castPower, math.huge)
                     task.wait(0.5)
                 end
+
+                -- cast just fired: re-read so shake + reel run in the same cycle
+                ShakeUi = PlayerGui:FindFirstChild("shakeui")
 
                 if ShakeUi and _G.Settings.Farm.Shake.Enable then
                     print("shake")
@@ -4011,13 +4052,20 @@ task.spawn(function()
                     until not ShakeUi or not getgenv().Ready or not Character:FindFirstChild(_G.RodSelect)
                 end
 
+                ReelUi = PlayerGui:FindFirstChild("reel")
                 if ReelUi and _G.Settings.Farm.Reel.Enable then
                     print("reel")
                     pcall(function()
                         local reel = PlayerGui:FindFirstChild("reel")
                         local bar = reel and reel:FindFirstChild("bar")
                         local playerbar = bar and bar:FindFirstChild("playerbar")
-                        playerbar:GetPropertyChangedSignal('Position'):Wait()
+                        if playerbar then
+                            local moved, conn = false, nil
+                            conn = playerbar:GetPropertyChangedSignal("Position"):Connect(function() moved = true end)
+                            local t0 = os.clock()
+                            repeat task.wait(0.05) until moved or (os.clock() - t0) > 5 or not PlayerGui:FindFirstChild("reel")
+                            if conn then conn:Disconnect() end
+                        end
                         print("Reel Position Changed")
                         task.wait(0.8)
                         game.ReplicatedStorage:WaitForChild("events"):WaitForChild("reelfinished"):FireServer(100, true)
@@ -4536,29 +4584,40 @@ table.sort(tpNames,function(a,b) return a:lower() < b:lower() end)
 local teleport_running = false
 local function StartTeleport()
     if teleport_running then return end
-    teleport_running = true
-    
-    local hrp = Character.HumanoidRootPart
-    local spot = tpFolder:FindFirstChild(selectedIsland)
 
-    if not spot then
-        for _, tp in ipairs(extraTPs) do
-            if tp.Name == selectedIsland then
-                spot = {CFrame = CFrame.new(tp.Position)}
-                break
+    if selectedIsland == nil or selectedIsland == "" then
+        warn("[Pish] Teleport: pick a location first")
+        return
+    end
+
+    teleport_running = true
+    local ok, err = pcall(function()
+        local char = Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local spot = tpFolder and tpFolder:FindFirstChild(selectedIsland)
+
+        if not spot then
+            for _, tp in ipairs(extraTPs or {}) do
+                if tp.Name == selectedIsland then
+                    spot = {CFrame = CFrame.new(tp.Position)}
+                    break
+                end
             end
         end
+
+        if hrp and spot then
+            hrp.CFrame = spot.CFrame + Vector3.new(0, 5, 0)
+        else
+            warn("[Pish] Teleport: cannot resolve " .. tostring(selectedIsland))
+        end
+    end)
+    if not ok then
+        warn("[Pish] Teleport failed: " .. tostring(err))
     end
 
-    if hrp and spot then
-        pcall(function() hrp.CFrame = spot.CFrame + Vector3.new(0,5,0) end)
-    end
     task.wait()
-
-teleport_running = false
-
+    teleport_running = false
 end
-
 local SelectTplocla = Tabs.Teleport:AddDropdown("", {
     Title = "Select Location",
     Values = tpNames,
