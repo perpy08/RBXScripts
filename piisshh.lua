@@ -1185,7 +1185,7 @@ if queue_on_teleport and Config.ReloadUrl ~= "" then
 			_G.__ZenGlitchJanitor = nil
 		end
 		local ok, res = pcall(game.HttpGet, game,
-			"https://raw.githubusercontent.com/perpy08/RBXScripts/main/Universal-Misc.lua")
+			"https://raw.githubusercontent.com/perpy08/RBXScripts/refs/heads/main/piisshh.lua
 		if ok and result then
 			local fn = loadstring(result)
 			if fn then fn() end
